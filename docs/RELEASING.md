@@ -13,7 +13,9 @@ Stable versions use npm's `latest` tag; `X.Y.Z-alpha.N` uses `alpha`, and
 2. Add a dated `## [VERSION]` section to `CHANGELOG.md`. Do not repeat release
    notes in the README or this procedure.
 3. Run `npm run check` and `npm pack --dry-run`. Open and merge the reviewed
-   change only after CI passes for Node 22, Node 24 and emulated ARMv7.
+   change only after CI passes for Node 22 and Node 24. Emulated ARMv7 runs on
+   `main` after the merge. The release workflow does not wait for it, so look at
+   its result before approving publication.
 4. On `main`, manually run **Publish npm release** with `approved_version` set
    to the exact package version, then approve the protected `npm` environment.
 5. Confirm the workflow completed both `publish` and `github-release`. The

@@ -218,11 +218,15 @@ test('commands use the current cloud position while obstruction readings are rec
   assert.equal(known.pop(), undefined, 'no live reading yet');
   await gateway.read([gate], signal);
   await activate('open');
-  assert.deepEqual(known.pop(), live);
+  assert.deepEqual(known.pop(), { live, expiresAt: 190_000 });
   status = 1;
   t.mock.timers.tick(60_000);
   await activate('closed');
-  assert.deepEqual(known.pop(), { ...live, state: 'open' }, 'position is fetched per command');
+  assert.deepEqual(
+    known.pop(),
+    { live: { ...live, state: 'open' }, expiresAt: 190_000 },
+    'position is fetched per command, without extending the reading',
+  );
   t.mock.timers.tick(30_001);
   await activate('closed');
   assert.equal(known.pop(), undefined, 'an acknowledgement never renews obstruction readings');
@@ -274,5 +278,5 @@ test('a command that interrupts monitoring still knows the last live reading', a
   await started.promise;
   await gateway.activate(gate, 'open', signal, () => {});
   await interrupted;
-  assert.deepEqual(known, live);
+  assert.deepEqual(known, { live, expiresAt: 190_000 });
 });

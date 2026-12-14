@@ -132,12 +132,14 @@ export class CloudGateway {
   /** The cloud's current position plus the last live obstruction and lockout reading. */
   async #knownState(client: CentsysReadClient, gate: GateConfig, signal: AbortSignal) {
     const last = this.#verified.get(this.#key(gate));
-    if (!last || Date.now() - last.liveAt > TRIGGER_READING_MS) return undefined;
+    if (!last) return undefined;
+    const expiresAt = last.liveAt + TRIGGER_READING_MS;
+    if (Date.now() > expiresAt) return undefined;
     const rows = await client.overview(
       decodeDevices([{ serialNumber: gate.serialNumber }]),
       signal,
     );
-    return rows[0] && { ...last.live, state: rows[0].state };
+    return rows[0] && { live: { ...last.live, state: rows[0].state }, expiresAt };
   }
   async activate(
     gate: GateConfig,

@@ -406,7 +406,7 @@ test('a known position triggers without waiting for a status broadcast', async (
     ...options,
     target: 'open',
     connect: b.connect,
-    knownState: Promise.resolve(known),
+    knownState: Promise.resolve({ live: known, expiresAt: Infinity }),
     onState: (state) => observed.push(state),
   });
   assert.equal(result.activated, true);
@@ -421,11 +421,12 @@ test('a known position only speeds up a needed trigger; every other case waits f
     Promise.resolve(undefined),
     failed,
     new Promise(() => {}),
-    Promise.resolve({ ...known, state: 'open' }),
-    Promise.resolve({ ...known, state: 'closing' }),
-    Promise.resolve({ ...known, state: 'unknown' }),
-    Promise.resolve({ ...known, obstruction: true }),
-    Promise.resolve({ ...known, inhibited: true }),
+    Promise.resolve({ live: { ...known, state: 'open' }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, state: 'closing' }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, state: 'unknown' }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, obstruction: true }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, inhibited: true }, expiresAt: Infinity }),
+    Promise.resolve({ live: known, expiresAt: Date.now() - 1 }),
   ]) {
     const silent = broker({ stall: 'telemetry' });
     await assert.rejects(
@@ -454,7 +455,7 @@ test('a known position only speeds up a needed trigger; every other case waits f
       ...options,
       timeoutMs: 20,
       connect: monitor.connect,
-      knownState: Promise.resolve(known),
+      knownState: Promise.resolve({ live: known, expiresAt: Infinity }),
     }),
     (e) => e.code === 'timeout',
   );
@@ -468,7 +469,10 @@ test('telemetry arriving before the trigger overrides the known position', async
     ...options,
     target: 'open',
     connect: b.connect,
-    knownState: Promise.resolve({ state: 'closed', obstruction: null, inhibited: false }),
+    knownState: Promise.resolve({
+      live: { state: 'closed', obstruction: null, inhibited: false },
+      expiresAt: Infinity,
+    }),
   });
   assert.equal(result.activated, false);
   assert.equal(b.sent.filter((p) => p.data[2] === 3).length, 0);

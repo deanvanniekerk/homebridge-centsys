@@ -29,6 +29,11 @@ type Stage =
   | 'time'
   | 'activating'
   | 'ack';
+export interface KnownState {
+  live: LiveState;
+  /** When the obstruction and lockout reading becomes too old to support a trigger. */
+  expiresAt: number;
+}
 interface Options {
   /** Test seam only; not configurable through Homebridge. */
   connect?: (options: ConnectOptions) => MqttClient;
@@ -48,7 +53,7 @@ interface Options {
    * The gate's state from another source, so a command need not wait about 12 seconds for
    * the first broadcast. Used only when it calls for a trigger; telemetry decides otherwise.
    */
-  knownState?: Promise<LiveState | undefined>;
+  knownState?: Promise<KnownState | undefined>;
   /** Called as each stage ends, including the one a session finishes or fails in. */
   onStageEnd?: (stage: Stage) => void;
   /** Numeric protocol diagnostics only; never raw packets or device/account identifiers. */
@@ -92,7 +97,7 @@ export async function gateSession(options: Options): Promise<MqttResult> {
     let configVersion = 0;
     let challenge: Buffer | undefined;
     let live: LiveState | undefined;
-    let known: LiveState | undefined;
+    let known: KnownState | undefined;
     let liveAt = 0;
     let stage: Stage = 'connect';
     const enter = (next: Stage) => {
@@ -165,17 +170,17 @@ export async function gateSession(options: Options): Promise<MqttResult> {
       );
     };
     const knownStateTriggers = () => {
-      if (!known || options.target === undefined) return false;
+      if (!known || Date.now() > known.expiresAt || options.target === undefined) return false;
       try {
-        return needsTrigger(options.target, known);
+        return needsTrigger(options.target, known.live);
       } catch {
         return false;
       }
     };
     const proceed = () => {
       if (done || !ready || !challenge || stage !== 'telemetry') return;
-      if (!live && knownStateTriggers()) {
-        live = known;
+      if (!live && known && knownStateTriggers()) {
+        live = known.live;
         liveAt = Date.now();
       }
       if (!live) return;

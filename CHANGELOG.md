@@ -4,6 +4,24 @@ Release notes for `homebridge-centsys` live here. The release workflow publishes
 the section matching `package.json` to GitHub, so the npm package, tag and GitHub
 release all use the same version and notes.
 
+## [1.3.0] - 2026-12-14
+
+### Added
+
+- Diagnostic logging records when HomeKit requests a movement, how long the
+  plugin took to send the trigger, and how long each step took.
+
+### Changed
+
+- Trigger the gate as soon as it answers instead of first waiting about 12
+  seconds for its live status broadcast. The position now comes from the cloud
+  during the handshake. The plugin still waits when it has no recent live
+  reading or the gate reported an obstruction or lockout. If another remote
+  moves the gate just before a request, the trigger can reverse it.
+- Report a silent gate as "Connected to CENTSYS, but the gate did not respond"
+  instead of a generic deadline error. Diagnostic logging now separates the
+  broker connection, subscription and gate reply stages.
+
 ## [1.2.0] - 2026-11-16
 
 ### Added

@@ -286,3 +286,11 @@ A synthetic reply with one nonzero decoded byte reproduced the exact rejection. 
 ### TypeScript and project structure alignment — 22 September 2026
 
 The runtime was grouped into cloud, auth, setup, gate and Homebridge modules. Zod now validates configuration, stored JSON, setup objects and HTTPS response fields while keeping the existing fixed error categories. Biome, both TypeScript projects, the production build, colocated Vitest suite and npm tarball contents are checked by `npm run check`. The package test verifies nested runtime modules, the compiled wizard, the pinned CA certificate and notices, and excludes source tests and raw validation captures. This is software regression evidence only. No controller traffic, physical gate movement, deployment or new reliability measurement was performed for this tooling change; prior hardware limitations remain as recorded above.
+
+### Triggering without waiting for a status broadcast — 1.3.0, 14 December 2026
+
+A read-only session held open against the owner's D5 Evo SMART+ received the identity challenge at 0.77 seconds and the first deviceOverview at 12.66 seconds. Commands previously waited for that broadcast, which accounts for most of the delay the owner reported.
+
+The 1.3.0 command path was then run from a development machine with command 03 blocked in the pre-activation callback and by an independent publish guard. Five runs reached the trigger point after 1.13, 1.17, 1.28, 1.41 and 2.42 seconds. No activation packet was sent and the gate did not move. One further run lost its connection before that point; a later monitoring session was disconnected with MQTT reason code 142 (session taken over), consistent with the installed plugin sharing the account client ID.
+
+Physical opening and closing through HomeKit on 1.3.0, and its timing on iHost, remain to be confirmed by the owner.

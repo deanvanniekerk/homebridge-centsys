@@ -8,6 +8,7 @@ import type {
 import type { CentsysConfig } from '../configuration.js';
 import { parseConfig } from '../configuration.js';
 import { CentsysError, formatError } from '../errors.js';
+import { formatTiming } from '../gate/command-timing.js';
 import type { Gateway } from '../gate/coordinator.js';
 import { GateCoordinator } from '../gate/coordinator.js';
 import { CloudGateway } from '../gate/gateway.js';
@@ -25,7 +26,8 @@ export class CentsysPlatform implements DynamicPlatformPlugin {
     dependencies: { gateway?: Gateway } = {},
   ) {
     try {
-      this.#config = parseConfig(config);
+      const parsed = parseConfig(config);
+      this.#config = parsed;
       this.#coordinator = new GateCoordinator(
         this.#config.gates,
         dependencies.gateway ??
@@ -36,7 +38,19 @@ export class CentsysPlatform implements DynamicPlatformPlugin {
                 `Gate activation reply: attempt=${reply.attempt}, code=${reply.code}, configVersion=${reply.configVersion}.`,
               );
             },
-            this.#config.timeZone ? { timeZone: this.#config.timeZone } : {},
+            {
+              ...(parsed.timeZone ? { timeZone: parsed.timeZone } : {}),
+              ...(parsed.diagnosticLogging
+                ? {
+                    onTiming: (timing) => {
+                      const index = parsed.gates.findIndex(
+                        (gate) => gate.serialNumber === timing.serialNumber,
+                      );
+                      this.log.info(`Gate ${index + 1} ${formatTiming(timing)}`);
+                    },
+                  }
+                : {}),
+            },
           ),
         this.#config.pollInterval,
       );
@@ -149,6 +163,10 @@ export class CentsysPlatform implements DynamicPlatformPlugin {
                 : message,
             );
           };
+          if (this.#config!.diagnosticLogging)
+            this.log.info(
+              `Gate ${index + 1} ${value === 0 ? 'open' : 'close'} requested from HomeKit.`,
+            );
           try {
             this.#coordinator!.requestTarget(
               gate.serialNumber,

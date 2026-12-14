@@ -32,6 +32,7 @@ function broker({
   identityExtra = [0, 0, 0],
   telemetryPayload,
   beforeEnd,
+  stall,
 } = {}) {
   const client = new EventEmitter();
   const sent = [];
@@ -44,13 +45,15 @@ function broker({
     if (callback && beforeEnd) beforeEnd(callback);
     else callback?.();
   };
-  client.subscribe = (topics, _opts, cb) =>
+  client.subscribe = (topics, _opts, cb) => {
+    if (stall === 'subscribe') return;
     queueMicrotask(() =>
       cb(
         null,
         topics.map((topic) => ({ topic, qos: 0 })),
       ),
     );
+  };
   const incoming = (suffix, data) => {
     if (!ended)
       client.emit('message', `${options.serialNumber}/${suffix}`, data, {
@@ -61,9 +64,11 @@ function broker({
     sent.push({ topic, data, opts });
     queueMicrotask(() => {
       cb?.();
-      if (topic.endsWith('/connectionRequest'))
+      if (topic.endsWith('/connectionRequest')) {
+        if (stall === 'gate-reply') return;
         incoming('connectionRequestResponse', Buffer.from([1]));
-      else if (data[2] === 1) {
+      } else if (data[2] === 1) {
+        if (stall === 'identity') return;
         const reply = header(
           2,
           Buffer.from([
@@ -79,7 +84,7 @@ function broker({
         );
         reply[3] = identityHeader;
         incoming('userRemoteTriggerResponse', reply);
-        incoming('deviceOverview', telemetryPayload ?? telemetry());
+        if (stall !== 'telemetry') incoming('deviceOverview', telemetryPayload ?? telemetry());
       } else if (data[2] === 5) {
         beforeTimeAck?.(incoming);
         incoming('userRemoteTriggerResponse', timeReply);
@@ -113,6 +118,7 @@ function broker({
       connections.push(opts);
       assert.equal(opts.rejectUnauthorized, true);
       assert.equal(opts.reconnectPeriod, 0);
+      if (stall === 'connect') return client;
       queueMicrotask(() => {
         client.connected = true;
         client.emit('connect');
@@ -389,6 +395,146 @@ test('MQTT diagnostic context survives session teardown and uncertain activation
       },
     );
     assert.equal(b.sent.filter((x) => x.data[2] === 3).length, scenario.target ? 1 : 0);
+  }
+});
+
+test('a known position triggers without waiting for a status broadcast', async () => {
+  const known = { state: 'closed', obstruction: null, inhibited: false, batteryVoltage: 13.4 };
+  const b = broker({ stall: 'telemetry' });
+  const observed = [];
+  const result = await gateSession({
+    ...options,
+    target: 'open',
+    connect: b.connect,
+    knownState: Promise.resolve({ live: known, expiresAt: Infinity }),
+    onState: (state) => observed.push(state),
+  });
+  assert.equal(result.activated, true);
+  assert.equal(b.sent.filter((p) => p.data[2] === 3).length, 1);
+  assert.deepEqual(observed, [], 'a known position is never reported as live telemetry');
+});
+test('a known position only speeds up a needed trigger; every other case waits for telemetry', async () => {
+  const known = { state: 'closed', obstruction: null, inhibited: false, batteryVoltage: 13.4 };
+  const failed = Promise.reject(new Error('cloud status failed'));
+  failed.catch(() => {});
+  for (const knownState of [
+    Promise.resolve(undefined),
+    failed,
+    new Promise(() => {}),
+    Promise.resolve({ live: { ...known, state: 'open' }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, state: 'closing' }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, state: 'unknown' }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, obstruction: true }, expiresAt: Infinity }),
+    Promise.resolve({ live: { ...known, inhibited: true }, expiresAt: Infinity }),
+    Promise.resolve({ live: known, expiresAt: Date.now() - 1 }),
+  ]) {
+    const silent = broker({ stall: 'telemetry' });
+    await assert.rejects(
+      gateSession({
+        ...options,
+        timeoutMs: 20,
+        target: 'open',
+        connect: silent.connect,
+        knownState,
+      }),
+      (e) => e.code === 'timeout' && e.diagnostic.stage === 'telemetry',
+    );
+    assert.equal(silent.sent.filter((p) => [3, 5].includes(p.data[2])).length, 0);
+    const b = broker();
+    const result = await gateSession({
+      ...options,
+      target: 'open',
+      connect: b.connect,
+      knownState,
+    });
+    assert.equal(result.activated, true);
+  }
+  const monitor = broker({ stall: 'telemetry' });
+  await assert.rejects(
+    gateSession({
+      ...options,
+      timeoutMs: 20,
+      connect: monitor.connect,
+      knownState: Promise.resolve({ live: known, expiresAt: Infinity }),
+    }),
+    (e) => e.code === 'timeout',
+  );
+});
+test('telemetry arriving before the trigger overrides the known position', async () => {
+  const b = broker({
+    stall: 'telemetry',
+    beforeTimeAck: (incoming) => incoming('deviceOverview', telemetry(0)),
+  });
+  const result = await gateSession({
+    ...options,
+    target: 'open',
+    connect: b.connect,
+    knownState: Promise.resolve({
+      live: { state: 'closed', obstruction: null, inhibited: false },
+      expiresAt: Infinity,
+    }),
+  });
+  assert.equal(result.activated, false);
+  assert.equal(b.sent.filter((p) => p.data[2] === 3).length, 0);
+});
+
+test('every stage end is reported once, in order, including corrected-version retries', async () => {
+  const opening = ['connect', 'subscribe', 'gate-reply', 'identity', 'telemetry'];
+  const command = ['time', 'activating', 'ack'];
+  for (const [brokerOptions, target, expected] of [
+    [{}, undefined, opening],
+    [{}, 'open', [...opening, ...command]],
+    [
+      {
+        activationReplies: [
+          { code: 7, version: 9 },
+          { code: 1, version: 9 },
+        ],
+      },
+      'open',
+      [...opening, ...command, ...command],
+    ],
+    [{ stall: 'identity' }, 'open', opening.slice(0, 4)],
+  ]) {
+    const ended = [];
+    const session = gateSession({
+      ...options,
+      ...(target ? { target } : {}),
+      connect: broker(brokerOptions).connect,
+      onStageEnd: (stage) => ended.push(stage),
+    });
+    if (brokerOptions.stall) await assert.rejects(session);
+    else await session;
+    assert.deepEqual(ended, expected);
+  }
+});
+
+test('a silent gate is reported separately from broker and later session timeouts', async () => {
+  for (const [stall, code, publishes] of [
+    ['connect', 'timeout', 0],
+    ['subscribe', 'timeout', 0],
+    ['gate-reply', 'gate-unresponsive', 1],
+    ['identity', 'timeout', 2],
+  ]) {
+    for (const target of [undefined, 'open']) {
+      const b = broker({ stall });
+      await assert.rejects(
+        gateSession({
+          ...options,
+          timeoutMs: 20,
+          connect: b.connect,
+          ...(target ? { target } : {}),
+        }),
+        (error) => {
+          assert.equal(error.code, code);
+          assert.deepEqual(error.diagnostic, { operation: 'mqtt', stage: stall });
+          return true;
+        },
+      );
+      const requests = b.sent.filter((p) => !p.topic.endsWith('/disconnect'));
+      assert.equal(requests.length, publishes);
+      assert.equal(requests.filter((p) => [3, 5].includes(p.data[2])).length, 0);
+    }
   }
 });
 

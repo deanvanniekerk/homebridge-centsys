@@ -7,26 +7,35 @@ import type { ActivationResponse, LiveState, Target } from '../cloud/mqtt-codec.
 import { gateSession } from '../cloud/mqtt-session.js';
 import type { GateConfig } from '../configuration.js';
 import { CentsysError } from '../errors.js';
+import type { CommandTiming } from './command-timing.js';
+import { StepTimer } from './command-timing.js';
 import type { Overview } from './gate-model.js';
-import { LIVE_REFRESH_MS } from './gate-model.js';
+import { LIVE_REFRESH_MS, TRIGGER_READING_MS } from './gate-model.js';
 
 export class CloudGateway {
   #session: Session | undefined;
   #client: CentsysReadClient | undefined;
   #certificate: { pfx: Buffer; password: string } | undefined;
   #certificateAt = 0;
-  readonly #verified = new Map<string, { at: number; live: LiveState }>();
+  /** `at`: the gate last answered. `liveAt`: `live` was last read, for obstruction and lockout. */
+  readonly #verified = new Map<string, { at: number; live: LiveState; liveAt: number }>();
   #reading: { abort: AbortController; promise: Promise<Overview[]> } | undefined;
   #command = false;
   readonly #runSession: typeof gateSession;
   readonly #timeZone: string | undefined;
+  readonly #onTiming: ((timing: CommandTiming) => void) | undefined;
   constructor(
     readonly directory: string,
     readonly onActivationResponse?: (response: ActivationResponse & { attempt: number }) => void,
-    dependencies: { runSession?: typeof gateSession; timeZone?: string } = {},
+    dependencies: {
+      runSession?: typeof gateSession;
+      timeZone?: string;
+      onTiming?: (timing: CommandTiming) => void;
+    } = {},
   ) {
     this.#runSession = dependencies.runSession ?? gateSession;
     this.#timeZone = dependencies.timeZone;
+    this.#onTiming = dependencies.onTiming;
   }
   async #load() {
     const session = await readSession(this.directory);
@@ -87,8 +96,7 @@ export class CloudGateway {
       const key = this.#key(gate);
       const previous = this.#verified.get(key);
       if (previous && Date.now() - previous.at < LIVE_REFRESH_MS) continue;
-      // Remove old proof before probing: neither failure nor cancellation renews it.
-      this.#verified.delete(key);
+      // Neither failure nor cancellation renews the old proof, so the next read probes again.
       const result = await this.#lockedSession({
         session,
         serialNumber: gate.serialNumber,
@@ -97,7 +105,7 @@ export class CloudGateway {
         signal,
       });
       signal.throwIfAborted();
-      this.#verified.set(key, { at: Date.now(), live: result.live });
+      this.#verified.set(key, { at: Date.now(), live: result.live, liveAt: Date.now() });
       refreshed.add(key);
     }
     const rows = await client.overview(
@@ -121,6 +129,18 @@ export class CloudGateway {
       };
     });
   }
+  /** The cloud's current position plus the last live obstruction and lockout reading. */
+  async #knownState(client: CentsysReadClient, gate: GateConfig, signal: AbortSignal) {
+    const last = this.#verified.get(this.#key(gate));
+    if (!last) return undefined;
+    const expiresAt = last.liveAt + TRIGGER_READING_MS;
+    if (Date.now() > expiresAt) return undefined;
+    const rows = await client.overview(
+      decodeDevices([{ serialNumber: gate.serialNumber }]),
+      signal,
+    );
+    return rows[0] && { live: { ...last.live, state: rows[0].state }, expiresAt };
+  }
   async activate(
     gate: GateConfig,
     target: Target,
@@ -130,26 +150,39 @@ export class CloudGateway {
     if (!gate.enableControl || !gate.macAddress) throw new CentsysError('control-disabled');
     if (this.#command) throw new CentsysError('busy');
     this.#command = true;
+    const timer = new StepTimer();
+    const cloud = new AbortController();
     try {
       // The broker uses one account client ID. Finish monitoring teardown before control connects.
       const reading = this.#reading;
       reading?.abort.abort();
       await reading?.promise.catch(() => {});
+      timer.end('stop-monitoring');
       signal.throwIfAborted();
       const { session, client } = await this.#load();
-      return await this.#lockedSession({
+      // Fetched while the session connects, so the position costs no extra time.
+      const knownState = this.#knownState(
+        client,
+        gate,
+        AbortSignal.any([signal, cloud.signal]),
+      ).catch(() => undefined);
+      const certificate = await this.#getCertificate(client, signal);
+      timer.end('certificate');
+      const result = await this.#lockedSession({
         session,
         serialNumber: gate.serialNumber,
         macAddress: gate.macAddress,
-        certificate: await this.#getCertificate(client, signal),
+        certificate,
         target,
+        knownState,
         ...(this.#timeZone ? { timeZone: this.#timeZone } : {}),
         signal,
         onState: (live) => {
           if (signal.aborted) return;
-          this.#verified.set(this.#key(gate), { at: Date.now(), live });
+          this.#verified.set(this.#key(gate), { at: Date.now(), live, liveAt: Date.now() });
           onState(live);
         },
+        onStageEnd: (stage) => timer.end(stage),
         onActivationResponse: (reply) => this.onActivationResponse?.(reply),
         beforeActivation: async () => {
           const current = await readSession(this.directory);
@@ -162,11 +195,17 @@ export class CloudGateway {
           signal.throwIfAborted();
         },
       });
+      // Accepting a trigger proves the gate is online; only telemetry renews `live`.
+      const last = this.#verified.get(this.#key(gate));
+      if (result.activated && last) last.at = Date.now();
+      return result;
     } catch (error) {
       this.#verified.delete(this.#key(gate));
       throw error;
     } finally {
+      cloud.abort();
       this.#command = false;
+      this.#onTiming?.({ serialNumber: gate.serialNumber, target, steps: timer.steps });
     }
   }
 }

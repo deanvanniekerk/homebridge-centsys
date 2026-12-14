@@ -15,11 +15,14 @@ export type ErrorCode =
   | 'busy'
   | 'command-uncertain'
   | 'command-rejected'
-  | 'gate-authentication';
+  | 'gate-authentication'
+  | 'gate-unresponsive';
 
 const messages: Record<ErrorCode, string> = {
   'gate-authentication':
     'The controller rejected the remote identity. Check the protocol address and Remote user registration.',
+  'gate-unresponsive':
+    'Connected to CENTSYS, but the gate did not respond. Check its power and Wi-Fi.',
   'control-disabled': 'Gate control is not enabled for this configuration.',
   'state-unavailable': 'A usable gate state is unavailable. The command was not sent.',
   busy: 'A gate operation is already in progress.',
@@ -47,7 +50,16 @@ const diagnosticLabels = {
     'GetCertificate',
     'mqtt',
   ],
-  stage: ['connect', 'subscribe', 'identity', 'telemetry', 'time', 'activating', 'ack'],
+  stage: [
+    'connect',
+    'subscribe',
+    'gate-reply',
+    'identity',
+    'telemetry',
+    'time',
+    'activating',
+    'ack',
+  ],
   reason: [
     'missing-body',
     'body-too-large',

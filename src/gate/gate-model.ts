@@ -1,5 +1,10 @@
 export const LIVE_REFRESH_MS = 20_000;
 export const LIVE_EXPIRY_MS = 45_000;
+/**
+ * How long the last live obstruction and lockout reading may support an immediate trigger.
+ * Covers one command followed by a full monitoring renewal, so a second command stays fast.
+ */
+export const TRIGGER_READING_MS = 90_000;
 
 export type GateState =
   | 'unknown'

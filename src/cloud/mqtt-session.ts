@@ -20,6 +20,20 @@ import {
 import { controllerTimeZone } from './time-zone.js';
 
 type ConnectOptions = IClientOptions & Pick<ConnectionOptions, 'pfx' | 'passphrase'>;
+type Stage =
+  | 'connect'
+  | 'subscribe'
+  | 'gate-reply'
+  | 'identity'
+  | 'telemetry'
+  | 'time'
+  | 'activating'
+  | 'ack';
+export interface KnownState {
+  live: LiveState;
+  /** When the obstruction and lockout reading becomes too old to support a trigger. */
+  expiresAt: number;
+}
 interface Options {
   /** Test seam only; not configurable through Homebridge. */
   connect?: (options: ConnectOptions) => MqttClient;
@@ -35,10 +49,18 @@ interface Options {
   /** Recheck local session/configuration immediately before a physical command. */
   beforeActivation?: () => Promise<void>;
   onState?: (state: LiveState) => void;
+  /**
+   * The gate's state from another source, so a command need not wait about 12 seconds for
+   * the first broadcast. Used only when it calls for a trigger; telemetry decides otherwise.
+   */
+  knownState?: Promise<KnownState | undefined>;
+  /** Called as each stage ends, including the one a session finishes or fails in. */
+  onStageEnd?: (stage: Stage) => void;
   /** Numeric protocol diagnostics only; never raw packets or device/account identifiers. */
   onActivationResponse?: (response: ActivationResponse & { attempt: number }) => void;
 }
 export interface MqttResult {
+  /** Live telemetry, or the known state when a command triggered before any arrived. */
   live: LiveState;
   activated: boolean;
 }
@@ -75,12 +97,18 @@ export async function gateSession(options: Options): Promise<MqttResult> {
     let configVersion = 0;
     let challenge: Buffer | undefined;
     let live: LiveState | undefined;
+    let known: KnownState | undefined;
     let liveAt = 0;
-    let stage: 'connect' | 'identity' | 'telemetry' | 'time' | 'activating' | 'ack' = 'connect';
+    let stage: Stage = 'connect';
+    const enter = (next: Stage) => {
+      options.onStageEnd?.(stage);
+      stage = next;
+    };
     const finish = (error?: CentsysError) => {
       if (done) return;
       error = error?.withContext({ operation: 'mqtt', stage });
       done = true;
+      options.onStageEnd?.(stage);
       clearTimeout(timer);
       options.signal?.removeEventListener('abort', aborted);
       const settle = () => {
@@ -124,7 +152,9 @@ export async function gateSession(options: Options): Promise<MqttResult> {
     };
     const aborted = () => finish(new CentsysError('cancelled'));
     const timer = setTimeout(
-      () => finish(new CentsysError('timeout')),
+      () =>
+        // At this stage the broker has accepted us; only the gate's own reply is missing.
+        finish(new CentsysError(stage === 'gate-reply' ? 'gate-unresponsive' : 'timeout')),
       options.timeoutMs ?? 25_000,
     );
     options.signal?.addEventListener('abort', aborted, { once: true });
@@ -139,14 +169,27 @@ export async function gateSession(options: Options): Promise<MqttResult> {
         },
       );
     };
+    const knownStateTriggers = () => {
+      if (!known || Date.now() > known.expiresAt || options.target === undefined) return false;
+      try {
+        return needsTrigger(options.target, known.live);
+      } catch {
+        return false;
+      }
+    };
     const proceed = () => {
-      if (done || !ready || !challenge || !live || stage !== 'telemetry') return;
+      if (done || !ready || !challenge || stage !== 'telemetry') return;
+      if (!live && known && knownStateTriggers()) {
+        live = known.live;
+        liveAt = Date.now();
+      }
+      if (!live) return;
       try {
         if (options.target === undefined || !needsTrigger(options.target, live)) {
           finish();
           return;
         }
-        stage = 'time';
+        enter('time');
         publish(
           'userRemoteTrigger',
           timePacket(
@@ -161,7 +204,7 @@ export async function gateSession(options: Options): Promise<MqttResult> {
     };
     const activate = async () => {
       if (done || stage !== 'time' || !challenge || !live || options.target === undefined) return;
-      stage = 'activating';
+      enter('activating');
       try {
         await options.beforeActivation?.();
         if (done) return;
@@ -171,7 +214,7 @@ export async function gateSession(options: Options): Promise<MqttResult> {
           return;
         }
         const packet = triggerPacket(options.macAddress, challenge, configVersion);
-        stage = 'ack';
+        enter('ack');
         attempts++;
         awaitingOutcome = true;
         publish('userRemoteTrigger', packet, 'userRemoteTriggerResponse');
@@ -179,6 +222,13 @@ export async function gateSession(options: Options): Promise<MqttResult> {
         finish(error instanceof CentsysError ? error : new CentsysError('protocol'));
       }
     };
+    options.knownState?.then(
+      (state) => {
+        known = state;
+        proceed();
+      },
+      () => {}, // Telemetry still decides.
+    );
     try {
       const connectionOptions: ConnectOptions = {
         protocol: 'mqtts',
@@ -202,7 +252,9 @@ export async function gateSession(options: Options): Promise<MqttResult> {
         if (!done) finish(new CentsysError('transport'));
       });
       client.on('disconnect', () => finish(new CentsysError('transport')));
-      client.on('connect', () =>
+      client.on('connect', () => {
+        if (done) return;
+        enter('subscribe');
         client!.subscribe(
           [
             topic('connectionRequestResponse'),
@@ -214,33 +266,33 @@ export async function gateSession(options: Options): Promise<MqttResult> {
             if (error || !granted || granted.some((g) => g.qos > 2)) {
               finish(
                 new CentsysError('protocol', {
-                  stage: 'subscribe',
                   reason: 'subscription-rejected',
                 }),
               );
               return;
             }
+            enter('gate-reply');
             publish('connectionRequest', Buffer.alloc(0), 'connectionRequestResponse', 2);
           },
-        ),
-      );
+        );
+      });
       client.on('message', (name, payload, packet) => {
         if (done || packet.retain) return;
         try {
-          if (name === topic('connectionRequestResponse') && stage === 'connect') {
+          if (name === topic('connectionRequestResponse') && stage === 'gate-reply') {
             if (payload.length !== 1)
               throw new CentsysError('protocol', {
                 reason: 'packet-length',
                 bytes: payload.length,
               });
             operatorConnected = true;
-            stage = 'identity';
+            enter('identity');
             publish('userRemoteTrigger', identity, 'userRemoteTriggerResponse');
           } else if (name === topic('userRemoteTriggerResponse')) {
             if (stage === 'identity') {
               challenge = challengeFrom(payload, options.macAddress);
               ready = true;
-              stage = 'telemetry';
+              enter('telemetry');
               proceed();
             } else if (stage === 'time' && isResponse(payload, 6)) void activate();
             else if (stage === 'ack') {
@@ -259,7 +311,7 @@ export async function gateSession(options: Options): Promise<MqttResult> {
                 // The controller explicitly rejected this version. Match the pinned
                 // reference's single negotiation, with all pre-command checks repeated.
                 configVersion = response.configVersion;
-                stage = 'time';
+                enter('time');
                 void activate();
               } else finish(activated ? undefined : new CentsysError('command-rejected'));
             }

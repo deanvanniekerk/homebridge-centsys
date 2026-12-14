@@ -150,6 +150,8 @@ function validTimeZone(value: string): boolean {
         busy: 'Another gate session is active. Wait for it to finish, then retry verification.',
         'gate-authentication':
           'The controller rejected this candidate address. Check the serial, Wi-Fi MAC and model; no gate command was sent.',
+        'gate-unresponsive':
+          'Connected to CENTSYS, but the gate did not respond. Check its power, Wi-Fi and serial number, then retry verification.',
         timeout:
           'Verification timed out. Leave the gate Wi-Fi on, close the official apps and allow reconnection time before trying again.',
         'control-disabled': 'Address verification is unavailable for this model.',
